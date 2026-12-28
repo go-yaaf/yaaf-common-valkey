@@ -1,468 +1,581 @@
-// Structure definitions and factory method for Valkey implementation of IDataCache and IMessageBus
-//
+// Valkey implementation of database.IDataCache.
 
-package facilities
+package valkey
 
 import (
 	"context"
 	"fmt"
 	"time"
 
-	. "github.com/go-yaaf/yaaf-common/database"
-	. "github.com/go-yaaf/yaaf-common/entity"
+	"github.com/valkey-io/valkey-go"
+
+	"github.com/go-yaaf/yaaf-common/database"
+	"github.com/go-yaaf/yaaf-common/entity"
 )
+
+func expirationMillis(expiration []time.Duration) (int64, bool) {
+	if len(expiration) == 0 || expiration[0] <= 0 {
+		return 0, false
+	}
+	return max(1, expiration[0].Milliseconds()), true
+}
 
 // region Key actions ----------------------------------------------------------------------------------------------
 
-// GetRaw gets the value of a key in a byte array format
-func (r *ValkeyAdapter) GetRaw(key string) ([]byte, error) {
-	var bytes []byte
-
+// GetRaw gets the raw byte value of a key.
+func (r *ValkeyAdapter) GetRaw(ctx context.Context, key string) ([]byte, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, errClientNotInitialized
+	}
 	cmd := r.rc.B().Get().Key(key).Build()
-	res := r.rc.Do(context.Background(), cmd)
+	return r.rc.Do(ctx, cmd).AsBytes()
+}
 
-	if err := res.Error(); err != nil {
+// Get gets the value of a key and unmarshals it into an Entity.
+func (r *ValkeyAdapter) Get(ctx context.Context, factory entity.EntityFactory, key string) (entity.Entity, error) {
+	if factory == nil {
+		return nil, errNilFactory
+	}
+	bytes, err := r.GetRaw(ctx, key)
+	if err != nil {
 		return nil, err
-	} else {
-		if bytes, err = res.AsBytes(); err != nil {
-			return nil, err
-		} else {
-			return bytes, nil
-		}
 	}
+	return rawToEntity(factory, bytes)
 }
 
-// Get gets the value of a key as entity
-func (r *ValkeyAdapter) Get(factory EntityFactory, key string) (Entity, error) {
-	if bytes, err := r.GetRaw(key); err != nil {
-		return nil, err
-	} else {
-		return rawToEntity(factory, bytes)
+// SetRaw sets the raw byte value of a key with an optional expiration.
+func (r *ValkeyAdapter) SetRaw(ctx context.Context, key string, bytes []byte, expiration ...time.Duration) error {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return errClientNotInitialized
 	}
+	var cmd valkey.Completed
+	if ms, ok := expirationMillis(expiration); ok {
+		cmd = r.rc.B().Set().Key(key).Value(valkey.BinaryString(bytes)).PxMilliseconds(ms).Build()
+	} else {
+		cmd = r.rc.B().Set().Key(key).Value(valkey.BinaryString(bytes)).Build()
+	}
+	return r.rc.Do(ctx, cmd).Error()
 }
 
-// SetRaw sets value of key in a byte array format
-func (r *ValkeyAdapter) SetRaw(key string, bytes []byte, expiration ...time.Duration) error {
-	if len(expiration) > 0 {
-		cmd := r.rc.B().Set().Key(key).Value(string(bytes)).Ex(expiration[0]).Build()
-		res := r.rc.Do(context.Background(), cmd)
-		return res.Error()
-	} else {
-		cmd := r.rc.B().Set().Key(key).Value(string(bytes)).Build()
-		res := r.rc.Do(context.Background(), cmd)
-		return res.Error()
-	}
-}
-
-// Set sets value of key with optional expiration
-func (r *ValkeyAdapter) Set(key string, entity Entity, expiration ...time.Duration) error {
-	if bytes, err := entityToRaw(entity); err != nil {
+// Set sets the value of a key with an optional expiration.
+func (r *ValkeyAdapter) Set(ctx context.Context, key string, ent entity.Entity, expiration ...time.Duration) error {
+	bytes, err := entityToRaw(ent)
+	if err != nil {
 		return err
-	} else {
-		return r.SetRaw(key, bytes, expiration...)
 	}
+	return r.SetRaw(ctx, key, bytes, expiration...)
 }
 
-// SetNX sets value of key only if it is not exist with optional expiration, return false if the key exists
-func (r *ValkeyAdapter) SetNX(key string, entity Entity, expiration ...time.Duration) (bool, error) {
-	if bytes, err := entityToRaw(entity); err != nil {
+// SetNX sets the value of a key only if it does not exist, returning false if it already exists.
+func (r *ValkeyAdapter) SetNX(ctx context.Context, key string, ent entity.Entity, expiration ...time.Duration) (bool, error) {
+	bytes, err := entityToRaw(ent)
+	if err != nil {
 		return false, err
+	}
+	return r.SetRawNX(ctx, key, bytes, expiration...)
+}
+
+// SetRawNX sets the raw byte value of a key only if it does not exist, returning false if it already exists.
+func (r *ValkeyAdapter) SetRawNX(ctx context.Context, key string, bytes []byte, expiration ...time.Duration) (bool, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return false, errClientNotInitialized
+	}
+	var cmd valkey.Completed
+	if ms, ok := expirationMillis(expiration); ok {
+		cmd = r.rc.B().Set().Key(key).Value(valkey.BinaryString(bytes)).Nx().PxMilliseconds(ms).Build()
 	} else {
-		return r.SetRawNX(key, bytes, expiration...)
+		cmd = r.rc.B().Set().Key(key).Value(valkey.BinaryString(bytes)).Nx().Build()
 	}
+	ok, err := r.rc.Do(ctx, cmd).AsBool()
+	if valkey.IsValkeyNil(err) {
+		return false, nil
+	}
+	return ok, err
 }
 
-// SetRawNX sets bytes value of key only if it is not exist with optional expiration, return false if the key exists
-func (r *ValkeyAdapter) SetRawNX(key string, bytes []byte, expiration ...time.Duration) (bool, error) {
-
-	cmd := r.rc.B().Set().Key(key).Value(string(bytes)).Build()
-	if len(expiration) > 0 {
-		cmd = r.rc.B().Set().Key(key).Value(string(bytes)).Ex(expiration[0]).Build()
+// Del deletes one or more keys.
+func (r *ValkeyAdapter) Del(ctx context.Context, keys ...string) error {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return errClientNotInitialized
 	}
-	res := r.rc.Do(context.Background(), cmd)
-	return res.AsBool()
-}
-
-// Del Delete keys
-func (r *ValkeyAdapter) Del(keys ...string) error {
+	if len(keys) == 0 {
+		return nil
+	}
 	cmd := r.rc.B().Del().Key(keys...).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.Error()
+	return r.rc.Do(ctx, cmd).Error()
 }
 
-// GetKeys Get the value of all the given keys
-func (r *ValkeyAdapter) GetKeys(factory EntityFactory, keys ...string) ([]Entity, error) {
+// GetKeys retrieves the values of the given keys and unmarshals them into Entities, skipping missing keys.
+func (r *ValkeyAdapter) GetKeys(ctx context.Context, factory entity.EntityFactory, keys ...string) ([]entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, errClientNotInitialized
+	}
+	if factory == nil {
+		return nil, errNilFactory
+	}
+	if len(keys) == 0 {
+		return []entity.Entity{}, nil
+	}
 
 	cmd := r.rc.B().Mget().Key(keys...).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	if res.Error() != nil {
-		return nil, res.Error()
+	values, err := r.rc.Do(ctx, cmd).ToArray()
+	if err != nil {
+		return nil, err
 	}
 
-	if list, err := res.AsStrSlice(); err != nil {
-		return nil, err
-	} else {
-		entities := make([]Entity, 0)
-		for _, str := range list {
-			if entity, er := rawToEntity(factory, []byte(str)); er == nil {
-				entities = append(entities, entity)
-			}
+	entities := make([]entity.Entity, 0, len(values))
+	for _, v := range values {
+		if v.IsNil() {
+			continue
 		}
-		return entities, nil
+		bytes, err := v.AsBytes()
+		if err != nil {
+			continue
+		}
+		if ent, err := rawToEntity(factory, bytes); err == nil {
+			entities = append(entities, ent)
+		}
 	}
+	return entities, nil
 }
 
-// GetRawKeys Get the value of all the given keys
-func (r *ValkeyAdapter) GetRawKeys(keys ...string) ([]Tuple[string, []byte], error) {
+// GetRawKeys retrieves the raw byte values of the given keys, skipping missing keys.
+func (r *ValkeyAdapter) GetRawKeys(ctx context.Context, keys ...string) ([]entity.Tuple[string, []byte], error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, errClientNotInitialized
+	}
+	if len(keys) == 0 {
+		return []entity.Tuple[string, []byte]{}, nil
+	}
 
 	cmd := r.rc.B().Mget().Key(keys...).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	if res.Error() != nil {
-		return nil, res.Error()
-	}
-
-	if list, err := res.AsStrSlice(); err != nil {
+	values, err := r.rc.Do(ctx, cmd).ToArray()
+	if err != nil {
 		return nil, err
-	} else {
-		tuples := make([]Tuple[string, []byte], 0)
-		for i, str := range list {
-			tuple := Tuple[string, []byte]{Key: fmt.Sprintf("%d", i), Value: []byte(str)}
-			tuples = append(tuples, tuple)
-		}
-		return tuples, nil
 	}
+
+	tuples := make([]entity.Tuple[string, []byte], 0, len(values))
+	for i, v := range values {
+		if v.IsNil() || i >= len(keys) {
+			continue
+		}
+		bytes, err := v.AsBytes()
+		if err != nil {
+			continue
+		}
+		tuples = append(tuples, entity.Tuple[string, []byte]{Key: keys[i], Value: bytes})
+	}
+	return tuples, nil
 }
 
-// AddRaw Set the byte array value of a key only if the key does not exist
-func (r *ValkeyAdapter) AddRaw(key string, bytes []byte, expiration time.Duration) (bool, error) {
-
-	cmd := r.rc.B().Setnx().Key(key).Value(string(bytes)).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.AsBool()
+// AddRaw sets the raw byte value of a key with expiration only if the key does not exist.
+func (r *ValkeyAdapter) AddRaw(ctx context.Context, key string, bytes []byte, expiration time.Duration) (bool, error) {
+	return r.SetRawNX(ctx, key, bytes, expiration)
 }
 
-// Add Set the value of a key only if the key does not exist
-func (r *ValkeyAdapter) Add(key string, entity Entity, expiration time.Duration) (bool, error) {
-	if bytes, err := entityToRaw(entity); err != nil {
+// Add sets the value of a key with expiration only if the key does not exist.
+func (r *ValkeyAdapter) Add(ctx context.Context, key string, ent entity.Entity, expiration time.Duration) (bool, error) {
+	bytes, err := entityToRaw(ent)
+	if err != nil {
 		return false, err
-	} else {
-		return r.AddRaw(key, bytes, expiration)
 	}
+	return r.AddRaw(ctx, key, bytes, expiration)
 }
 
-// Rename a key
-func (r *ValkeyAdapter) Rename(key string, newKey string) error {
-
+// Rename changes the name of a key.
+func (r *ValkeyAdapter) Rename(ctx context.Context, key string, newKey string) error {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return errClientNotInitialized
+	}
 	cmd := r.rc.B().Rename().Key(key).Newkey(newKey).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.Error()
+	return r.rc.Do(ctx, cmd).Error()
 }
 
-// Scan keys from the provided cursor
-func (r *ValkeyAdapter) Scan(from uint64, match string, count int64) (keys []string, cursor uint64, err error) {
-
+// Scan iterates over keys matching the pattern from the provided cursor.
+func (r *ValkeyAdapter) Scan(ctx context.Context, from uint64, match string, count int64) (keys []string, cursor uint64, err error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, 0, errClientNotInitialized
+	}
 	if len(match) == 0 {
 		match = "*"
 	}
 
-	cmd := r.rc.B().Scan().Cursor(from).Match(match).Count(count).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	if se, er := res.AsScanEntry(); er != nil {
-		return nil, 0, res.Error()
+	var cmd valkey.Completed
+	if count > 0 {
+		cmd = r.rc.B().Scan().Cursor(from).Match(match).Count(count).Build()
 	} else {
-		return se.Elements, se.Cursor, nil
+		cmd = r.rc.B().Scan().Cursor(from).Match(match).Build()
 	}
+	se, err := r.rc.Do(ctx, cmd).AsScanEntry()
+	if err != nil {
+		return nil, 0, err
+	}
+	return se.Elements, se.Cursor, nil
 }
 
-// Exists Check if key exists
-func (r *ValkeyAdapter) Exists(key string) (result bool, err error) {
+// Exists checks if a key exists.
+func (r *ValkeyAdapter) Exists(ctx context.Context, key string) (bool, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return false, errClientNotInitialized
+	}
 	cmd := r.rc.B().Exists().Key(key).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.AsBool()
+	return r.rc.Do(ctx, cmd).AsBool()
 }
 
 // endregion
 
 // region Hash actions ---------------------------------------------------------------------------------------------
 
-// HGet Get the value of a hash field
-func (r *ValkeyAdapter) HGet(factory EntityFactory, key, field string) (Entity, error) {
-	if bytes, err := r.HGetRaw(key, field); err != nil {
-		return nil, err
-	} else {
-		return rawToEntity(factory, bytes)
+// HGet gets the value of a hash field and unmarshals it into an Entity.
+func (r *ValkeyAdapter) HGet(ctx context.Context, factory entity.EntityFactory, key, field string) (entity.Entity, error) {
+	if factory == nil {
+		return nil, errNilFactory
 	}
+	bytes, err := r.HGetRaw(ctx, key, field)
+	if err != nil {
+		return nil, err
+	}
+	return rawToEntity(factory, bytes)
 }
 
-// HGetRaw gets the rae value of a hash field
-func (r *ValkeyAdapter) HGetRaw(key, field string) ([]byte, error) {
+// HGetRaw gets the raw byte value of a hash field.
+func (r *ValkeyAdapter) HGetRaw(ctx context.Context, key, field string) ([]byte, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, errClientNotInitialized
+	}
 	cmd := r.rc.B().Hget().Key(key).Field(field).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.AsBytes()
+	return r.rc.Do(ctx, cmd).AsBytes()
 }
 
-// HKeys Get all the fields in a hash
-func (r *ValkeyAdapter) HKeys(key string) ([]string, error) {
+// HKeys gets all field names in a hash.
+func (r *ValkeyAdapter) HKeys(ctx context.Context, key string) ([]string, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, errClientNotInitialized
+	}
 	cmd := r.rc.B().Hkeys().Key(key).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.AsStrSlice()
+	return r.rc.Do(ctx, cmd).AsStrSlice()
 }
 
-// HGetAll Get all the fields and values in a hash
-func (r *ValkeyAdapter) HGetAll(factory EntityFactory, key string) (map[string]Entity, error) {
-	cmd := r.rc.B().Hgetall().Key(key).Build()
-	res := r.rc.Do(context.Background(), cmd)
-
-	result := make(map[string]Entity)
-
-	if list, err := res.AsStrMap(); err != nil {
-		return nil, err
-	} else {
-		for k, str := range list {
-			if entity, er := rawToEntity(factory, []byte(str)); er == nil {
-				result[k] = entity
-			}
-		}
-		return result, nil
+// HGetAll gets all fields and values in a hash, unmarshaling each value into an Entity.
+func (r *ValkeyAdapter) HGetAll(ctx context.Context, factory entity.EntityFactory, key string) (map[string]entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, errClientNotInitialized
 	}
-}
-
-// HGetRawAll gets all the fields and raw values in a hash
-func (r *ValkeyAdapter) HGetRawAll(key string) (map[string][]byte, error) {
-	cmd := r.rc.B().Hgetall().Key(key).Build()
-	res := r.rc.Do(context.Background(), cmd)
-
-	result := make(map[string][]byte)
-
-	if list, err := res.AsStrMap(); err != nil {
-		return nil, err
-	} else {
-		for k, str := range list {
-			result[k] = []byte(str)
-		}
-		return result, nil
+	if factory == nil {
+		return nil, errNilFactory
 	}
+	cmd := r.rc.B().Hgetall().Key(key).Build()
+	list, err := r.rc.Do(ctx, cmd).AsStrMap()
+	if err != nil {
+		return nil, err
+	}
+
+	result := make(map[string]entity.Entity, len(list))
+	for k, str := range list {
+		if ent, err := rawToEntity(factory, []byte(str)); err == nil {
+			result[k] = ent
+		}
+	}
+	return result, nil
 }
 
-// HSet Set the value of a hash field
-func (r *ValkeyAdapter) HSet(key, field string, entity Entity) error {
+// HGetRawAll gets all fields and raw byte values in a hash.
+func (r *ValkeyAdapter) HGetRawAll(ctx context.Context, key string) (map[string][]byte, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, errClientNotInitialized
+	}
+	cmd := r.rc.B().Hgetall().Key(key).Build()
+	list, err := r.rc.Do(ctx, cmd).AsStrMap()
+	if err != nil {
+		return nil, err
+	}
 
-	if bytes, err := entityToRaw(entity); err != nil {
+	result := make(map[string][]byte, len(list))
+	for k, str := range list {
+		result[k] = []byte(str)
+	}
+	return result, nil
+}
+
+// HSet sets the value of a hash field.
+func (r *ValkeyAdapter) HSet(ctx context.Context, key, field string, ent entity.Entity) error {
+	bytes, err := entityToRaw(ent)
+	if err != nil {
 		return err
-	} else {
-		cmd := r.rc.B().Hset().Key(key).FieldValue().FieldValue(field, string(bytes)).Build()
-		res := r.rc.Do(context.Background(), cmd)
-		return res.Error()
 	}
+	return r.HSetRaw(ctx, key, field, bytes)
 }
 
-// HSetRaw sets the raw value of a hash field
-func (r *ValkeyAdapter) HSetRaw(key, field string, bytes []byte) error {
-	cmd := r.rc.B().Hset().Key(key).FieldValue().FieldValue(field, string(bytes)).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.Error()
+// HSetRaw sets the raw byte value of a hash field.
+func (r *ValkeyAdapter) HSetRaw(ctx context.Context, key, field string, bytes []byte) error {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return errClientNotInitialized
+	}
+	cmd := r.rc.B().Hset().Key(key).FieldValue().FieldValue(field, valkey.BinaryString(bytes)).Build()
+	return r.rc.Do(ctx, cmd).Error()
 }
 
-// HSetNX Set value of key only if it is not exist with optional expiration, return false if the key exists
-func (r *ValkeyAdapter) HSetNX(key string, field string, entity Entity) (bool, error) {
-	if bytes, err := entityToRaw(entity); err != nil {
+// HSetNX sets the value of a hash field only if it does not exist.
+func (r *ValkeyAdapter) HSetNX(ctx context.Context, key, field string, ent entity.Entity) (bool, error) {
+	bytes, err := entityToRaw(ent)
+	if err != nil {
 		return false, err
-	} else {
-		cmd := r.rc.B().Hsetnx().Key(key).Field(field).Value(string(bytes)).Build()
-		res := r.rc.Do(context.Background(), cmd)
-		return res.AsBool()
 	}
+	return r.HSetRawNX(ctx, key, field, bytes)
 }
 
-// HSetRawNX sets the raw value of key only if it is not exist with optional expiration, return false if the key exists
-func (r *ValkeyAdapter) HSetRawNX(key string, field string, bytes []byte) (bool, error) {
-	cmd := r.rc.B().Hsetnx().Key(key).Field(field).Value(string(bytes)).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.AsBool()
+// HSetRawNX sets the raw byte value of a hash field only if it does not exist.
+func (r *ValkeyAdapter) HSetRawNX(ctx context.Context, key, field string, bytes []byte) (bool, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return false, errClientNotInitialized
+	}
+	cmd := r.rc.B().Hsetnx().Key(key).Field(field).Value(valkey.BinaryString(bytes)).Build()
+	return r.rc.Do(ctx, cmd).AsBool()
 }
 
-// HDel Delete one or more hash fields
-func (r *ValkeyAdapter) HDel(key string, fields ...string) error {
+// HDel deletes one or more hash fields.
+func (r *ValkeyAdapter) HDel(ctx context.Context, key string, fields ...string) error {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return errClientNotInitialized
+	}
+	if len(fields) == 0 {
+		return nil
+	}
 	cmd := r.rc.B().Hdel().Key(key).Field(fields...).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.Error()
+	return r.rc.Do(ctx, cmd).Error()
 }
 
-// HAdd sets the value of a key only if the key does not exist
-func (r *ValkeyAdapter) HAdd(key, field string, entity Entity) (bool, error) {
-	if bytes, err := entityToRaw(entity); err != nil {
-		return false, err
-	} else {
-		cmd := r.rc.B().Hsetnx().Key(key).Field(field).Value(string(bytes)).Build()
-		res := r.rc.Do(context.Background(), cmd)
-		return res.AsBool()
+// HAdd sets the value of a hash field only if it does not exist.
+func (r *ValkeyAdapter) HAdd(ctx context.Context, key, field string, ent entity.Entity) (bool, error) {
+	return r.HSetNX(ctx, key, field, ent)
+}
+
+// HAddRaw sets the raw byte value of a hash field only if it does not exist.
+func (r *ValkeyAdapter) HAddRaw(ctx context.Context, key, field string, bytes []byte) (bool, error) {
+	return r.HSetRawNX(ctx, key, field, bytes)
+}
+
+// HExists checks if a hash field exists.
+func (r *ValkeyAdapter) HExists(ctx context.Context, key, field string) (bool, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return false, errClientNotInitialized
 	}
-}
-
-// HAddRaw sets the raw value of a key only if the key does not exist
-func (r *ValkeyAdapter) HAddRaw(key, field string, bytes []byte) (bool, error) {
-	cmd := r.rc.B().Hsetnx().Key(key).Field(field).Value(string(bytes)).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.AsBool()
-}
-
-// HExists Check if key exists
-func (r *ValkeyAdapter) HExists(key, field string) (bool, error) {
 	cmd := r.rc.B().Hexists().Key(key).Field(field).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.AsBool()
+	return r.rc.Do(ctx, cmd).AsBool()
 }
 
 // endregion
 
 // region List actions ---------------------------------------------------------------------------------------------
 
-// RPush Append one or multiple values to a list
-func (r *ValkeyAdapter) RPush(key string, value ...Entity) error {
-	values := make([]string, 0)
+// RPush appends one or multiple values to a list.
+func (r *ValkeyAdapter) RPush(ctx context.Context, key string, value ...entity.Entity) error {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return errClientNotInitialized
+	}
+	if len(value) == 0 {
+		return nil
+	}
+	values := make([]string, 0, len(value))
 	for _, v := range value {
-
-		if bytes, err := entityToRaw(v); err != nil {
-			continue
-		} else {
-			values = append(values, string(bytes))
+		bytes, err := entityToRaw(v)
+		if err != nil {
+			return err
 		}
+		values = append(values, valkey.BinaryString(bytes))
 	}
 	cmd := r.rc.B().Rpush().Key(key).Element(values...).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.Error()
+	return r.rc.Do(ctx, cmd).Error()
 }
 
-// LPush Prepend one or multiple values to a list
-func (r *ValkeyAdapter) LPush(key string, value ...Entity) error {
-	values := make([]string, 0)
+// LPush prepends one or multiple values to a list.
+func (r *ValkeyAdapter) LPush(ctx context.Context, key string, value ...entity.Entity) error {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return errClientNotInitialized
+	}
+	if len(value) == 0 {
+		return nil
+	}
+	values := make([]string, 0, len(value))
 	for _, v := range value {
-
-		if bytes, err := entityToRaw(v); err != nil {
-			continue
-		} else {
-			values = append(values, string(bytes))
+		bytes, err := entityToRaw(v)
+		if err != nil {
+			return err
 		}
+		values = append(values, valkey.BinaryString(bytes))
 	}
 	cmd := r.rc.B().Lpush().Key(key).Element(values...).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	return res.Error()
+	return r.rc.Do(ctx, cmd).Error()
 }
 
-// RPop Remove and get the last element in a list
-func (r *ValkeyAdapter) RPop(factory EntityFactory, key string) (Entity, error) {
-
+// RPop removes and returns the last element in a list.
+func (r *ValkeyAdapter) RPop(ctx context.Context, factory entity.EntityFactory, key string) (entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, errClientNotInitialized
+	}
+	if factory == nil {
+		return nil, errNilFactory
+	}
 	cmd := r.rc.B().Rpop().Key(key).Build()
-	res := r.rc.Do(context.Background(), cmd)
-
-	if bytes, err := res.AsBytes(); err != nil {
+	bytes, err := r.rc.Do(ctx, cmd).AsBytes()
+	if err != nil {
 		return nil, err
-	} else {
-		return rawToEntity(factory, bytes)
 	}
+	return rawToEntity(factory, bytes)
 }
 
-// LPop Remove and get the first element in a list
-func (r *ValkeyAdapter) LPop(factory EntityFactory, key string) (entity Entity, err error) {
+// LPop removes and returns the first element in a list.
+func (r *ValkeyAdapter) LPop(ctx context.Context, factory entity.EntityFactory, key string) (entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, errClientNotInitialized
+	}
+	if factory == nil {
+		return nil, errNilFactory
+	}
 	cmd := r.rc.B().Lpop().Key(key).Build()
-	res := r.rc.Do(context.Background(), cmd)
-
-	if bytes, err := res.AsBytes(); err != nil {
+	bytes, err := r.rc.Do(ctx, cmd).AsBytes()
+	if err != nil {
 		return nil, err
-	} else {
-		return rawToEntity(factory, bytes)
 	}
+	return rawToEntity(factory, bytes)
 }
 
-// BRPop Remove and get the last element in a list or block until one is available
-func (r *ValkeyAdapter) BRPop(factory EntityFactory, timeout time.Duration, keys ...string) (key string, entity Entity, err error) {
-
-	cmd := r.rc.B().Brpop().Key(keys...).Timeout(float64(timeout)).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	if res.Error() != nil {
-		return "", nil, res.Error()
+// BRPop removes and returns the last element in a list, blocking until one is available, ctx is cancelled, or timeout expires.
+func (r *ValkeyAdapter) BRPop(ctx context.Context, factory entity.EntityFactory, timeout time.Duration, keys ...string) (string, entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return "", nil, errClientNotInitialized
 	}
-
-	/*
-		if cmd := r.rc.BRPop(r.ctx, timeout, keys...); cmd.Err() != nil {
-			return "", nil, err
-		} else {
-			if result, er := cmd.Result(); er != nil {
-				return "", nil, err
-			} else {
-				key = result[0]
-				entity, err = rawToEntity(factory, []byte(result[1]))
-				return
-			}
-		}
-
-	*/
-	return "", nil, fmt.Errorf("not implemented yet")
+	if factory == nil {
+		return "", nil, errNilFactory
+	}
+	if len(keys) == 0 {
+		return "", nil, errNoKeys
+	}
+	timeoutSec := timeout.Seconds()
+	if timeoutSec < 0 {
+		timeoutSec = 0
+	}
+	cmd := r.rc.B().Brpop().Key(keys...).Timeout(timeoutSec).Build()
+	return r.decodeBlockingPop(ctx, cmd, factory)
 }
 
-// BLPop Remove and get the first element in a list or block until one is available
-func (r *ValkeyAdapter) BLPop(factory EntityFactory, timeout time.Duration, keys ...string) (key string, entity Entity, err error) {
-
-	cmd := r.rc.B().Blpop().Key(keys...).Timeout(float64(timeout)).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	if res.Error() != nil {
-		return "", nil, res.Error()
+// BLPop removes and returns the first element in a list, blocking until one is available, ctx is cancelled, or timeout expires.
+func (r *ValkeyAdapter) BLPop(ctx context.Context, factory entity.EntityFactory, timeout time.Duration, keys ...string) (string, entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return "", nil, errClientNotInitialized
 	}
-
-	/*
-		if cmd := r.rc.BLPop(r.ctx, timeout, keys...); cmd.Err() != nil {
-			return "", nil, err
-		} else {
-			if result, er := cmd.Result(); er != nil {
-				return "", nil, err
-			} else {
-				key = result[0]
-				entity, err = rawToEntity(factory, []byte(result[1]))
-				return
-			}
-		}
-
-	*/
-	return "", nil, fmt.Errorf("not implemented yet")
+	if factory == nil {
+		return "", nil, errNilFactory
+	}
+	if len(keys) == 0 {
+		return "", nil, errNoKeys
+	}
+	timeoutSec := timeout.Seconds()
+	if timeoutSec < 0 {
+		timeoutSec = 0
+	}
+	cmd := r.rc.B().Blpop().Key(keys...).Timeout(timeoutSec).Build()
+	return r.decodeBlockingPop(ctx, cmd, factory)
 }
 
-// LRange Get a range of elements from list
-func (r *ValkeyAdapter) LRange(factory EntityFactory, key string, start, stop int64) ([]Entity, error) {
+func (r *ValkeyAdapter) decodeBlockingPop(ctx context.Context, cmd valkey.Completed, factory entity.EntityFactory) (string, entity.Entity, error) {
+	arr, err := r.rc.Do(ctx, cmd).ToArray()
+	if err != nil {
+		return "", nil, err
+	}
+	if len(arr) != 2 {
+		return "", nil, fmt.Errorf("unexpected response length: got %d, want 2", len(arr))
+	}
+	poppedKey, err := arr[0].ToString()
+	if err != nil {
+		return "", nil, err
+	}
+	bytes, err := arr[1].AsBytes()
+	if err != nil {
+		return "", nil, err
+	}
+	ent, err := rawToEntity(factory, bytes)
+	if err != nil {
+		return "", nil, err
+	}
+	return poppedKey, ent, nil
+}
+
+// LRange gets a range of elements from a list.
+func (r *ValkeyAdapter) LRange(ctx context.Context, factory entity.EntityFactory, key string, start, stop int64) ([]entity.Entity, error) {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
+		return nil, errClientNotInitialized
+	}
+	if factory == nil {
+		return nil, errNilFactory
+	}
 	cmd := r.rc.B().Lrange().Key(key).Start(start).Stop(stop).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	list, err := res.AsStrSlice()
+	values, err := r.rc.Do(ctx, cmd).ToArray()
 	if err != nil {
 		return nil, err
 	}
 
-	result := make([]Entity, 0)
-	for _, str := range list {
-		if entity, er := rawToEntity(factory, []byte(str)); er == nil {
-			result = append(result, entity)
+	result := make([]entity.Entity, 0, len(values))
+	for _, v := range values {
+		if v.IsNil() {
+			continue
+		}
+		bytes, err := v.AsBytes()
+		if err != nil {
+			continue
+		}
+		if ent, err := rawToEntity(factory, bytes); err == nil {
+			result = append(result, ent)
 		}
 	}
 	return result, nil
 }
 
-// LLen Get the length of a list
-func (r *ValkeyAdapter) LLen(key string) (result int64) {
-	cmd := r.rc.B().Llen().Key(key).Build()
-	res := r.rc.Do(context.Background(), cmd)
-	if rt, err := res.AsInt64(); err != nil {
+// LLen returns the length of a list, or 0 on error.
+func (r *ValkeyAdapter) LLen(ctx context.Context, key string) int64 {
+	ctx = normalizeContext(ctx)
+	if r.rc == nil {
 		return 0
-	} else {
-		return rt
 	}
+	cmd := r.rc.B().Llen().Key(key).Build()
+	rt, err := r.rc.Do(ctx, cmd).AsInt64()
+	if err != nil {
+		return 0
+	}
+	return rt
 }
 
 // endregion
 
 // region Distribute Locker actions ------------------------------------------------------------------------------------
 
-// ObtainLocker tries to obtain a new lock using a key with the given TTL
-func (r *ValkeyAdapter) ObtainLocker(key string, ttl time.Duration) (ILocker, error) {
-	// Create locker
-	return createNewLocker(r.uri, key, ttl)
+// ObtainLocker tries to obtain a distributed lock using key with the given TTL.
+func (r *ValkeyAdapter) ObtainLocker(ctx context.Context, key string, ttl time.Duration) (database.ILocker, error) {
+	return r.obtainLocker(ctx, key, ttl)
 }
 
 // endregion

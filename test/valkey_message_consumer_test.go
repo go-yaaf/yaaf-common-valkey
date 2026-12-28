@@ -5,6 +5,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -51,6 +52,9 @@ func (s *ValkeyConsumerTestSuite) SetupSuite() {
 
 // TearDownSuite will be run once at the end of the testing suite, after all tests have been run
 func (s *ValkeyConsumerTestSuite) TearDownSuite() {
+	if s.mq != nil {
+		_ = s.mq.Close()
+	}
 	err := utils.DockerUtils().StopContainer(containerName)
 	assert.Nil(s.T(), err)
 }
@@ -59,12 +63,12 @@ func (s *ValkeyConsumerTestSuite) TearDownSuite() {
 func (s *ValkeyConsumerTestSuite) createSUT() messaging.IMessageBus {
 
 	uri := fmt.Sprintf("valkey://localhost:%s", dbPort)
-	sut, err := facilities.NewValkeyMessageBus(uri)
+	sut, err := valkey.NewValkeyMessageBus(uri)
 	if err != nil {
 		panic(any(err))
 	}
 
-	if err := sut.Ping(5, 5); err != nil {
+	if err := sut.Ping(context.Background(), 5, 5); err != nil {
 		fmt.Println("error pinging database")
 		panic(any(err))
 	}
@@ -79,7 +83,7 @@ func (s *ValkeyConsumerTestSuite) TestValkeyMessageBus_Consumer() {
 	wg.Add(2)
 
 	// Create and run hero consumer
-	consumer, err := s.mq.CreateConsumer("consumer", NewHeroMessage, "hero")
+	consumer, err := s.mq.CreateConsumer(context.Background(), "consumer", NewHeroMessage, "hero")
 	if err != nil {
 		fmt.Println("error creating consumer", err.Error())
 		panic(any(err))
@@ -99,11 +103,13 @@ func (s *ValkeyConsumerTestSuite) TestValkeyMessageBus_Consumer() {
 }
 
 func consumerReader(c messaging.IMessageConsumer, wg *sync.WaitGroup) {
+	ctx := context.Background()
 	for {
-		message, err := c.Read(time.Second * 5)
+		message, err := c.Read(ctx, time.Second*5)
 		if err != nil {
 			fmt.Println("consumer read error", err.Error())
 			wg.Done()
+			return
 		} else {
 			sm := message.(*HeroMessage)
 			logger.Info("[consumerReader] hero: %s", sm.Hero.NAME())

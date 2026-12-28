@@ -5,6 +5,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -22,30 +23,31 @@ var ValkeyTopic = "hero"
 func TestValkeyProducer(t *testing.T) {
 	skipCI(t)
 
-	cli, err := facilities.NewValkeyMessageBus(ValkeyURI)
+	cli, err := valkey.NewValkeyMessageBus(ValkeyURI)
 	if err != nil {
 		panic(any(err))
 	}
 
-	if er := cli.Ping(5, 5); er != nil {
+	ctx := context.Background()
+	if er := cli.Ping(ctx, 5, 5); er != nil {
 		fmt.Println("error pinging database")
-		panic(any(err))
+		panic(any(er))
 	}
 
-	prod, er2 := cli.CreateProducer(ValkeyTopic)
+	prod, er2 := cli.CreateProducer(ctx, ValkeyTopic)
 	if er2 != nil {
 		fmt.Println("error creating producer")
-		panic(any(err))
+		panic(any(er2))
 	}
 
-	// Run in loop and produce heroes every 100 milli
+	// Run in loop and produce heroes every 500 milli
 	count := 0
 	for {
 		count++
 
 		msg := GetRandomHeroMessage(ValkeyTopic)
 		fmt.Printf("%d: creating hero: %s [%s] \n", count, msg.Addressee(), msg.SessionId())
-		if er := prod.Publish(msg); er != nil {
+		if er := prod.Publish(ctx, msg); er != nil {
 			panic(any(er))
 		}
 		time.Sleep(time.Millisecond * 500)
@@ -55,29 +57,30 @@ func TestValkeyProducer(t *testing.T) {
 func TestValkeyConsumer(t *testing.T) {
 	skipCI(t)
 
-	cli, err := facilities.NewValkeyMessageBus(ValkeyURI)
+	cli, err := valkey.NewValkeyMessageBus(ValkeyURI)
 	if err != nil {
 		panic(any(err))
 	}
 
-	if er := cli.Ping(5, 5); er != nil {
+	ctx := context.Background()
+	if er := cli.Ping(ctx, 5, 5); er != nil {
 		fmt.Println("error pinging database")
-		panic(any(err))
+		panic(any(er))
 	}
 
-	cons, er2 := cli.CreateConsumer("subscription", NewHeroMessage, ValkeyTopic)
+	cons, er2 := cli.CreateConsumer(ctx, "subscription", NewHeroMessage, ValkeyTopic)
 	if er2 != nil {
 		fmt.Println("error creating consumer")
-		panic(any(err))
+		panic(any(er2))
 	}
 
-	// Run in loop and produce heroes every 100 milli
+	// Run in loop and consume heroes
 	count := 0
 
 	for {
 		count++
 
-		if msg, er3 := cons.Read(time.Hour); er3 != nil {
+		if msg, er3 := cons.Read(ctx, time.Hour); er3 != nil {
 			fmt.Printf("error reading message: %s \n", er3.Error())
 			panic(any(er3))
 		} else {
@@ -89,20 +92,21 @@ func TestValkeyConsumer(t *testing.T) {
 func TestValkeyProducerConsumer(t *testing.T) {
 	skipCI(t)
 
-	cli, err := facilities.NewValkeyMessageBus(ValkeyURI)
+	cli, err := valkey.NewValkeyMessageBus(ValkeyURI)
 	if err != nil {
 		panic(any(err))
 	}
 
-	if er := cli.Ping(5, 5); er != nil {
+	ctx := context.Background()
+	if er := cli.Ping(ctx, 5, 5); er != nil {
 		fmt.Println("error pinging database")
-		panic(any(err))
+		panic(any(er))
 	}
 
-	prod, er2 := cli.CreateProducer(ValkeyTopic)
+	prod, er2 := cli.CreateProducer(ctx, ValkeyTopic)
 	if er2 != nil {
 		fmt.Println("error creating producer")
-		panic(any(err))
+		panic(any(er2))
 	}
 
 	// Listen to topic
@@ -111,20 +115,20 @@ func TestValkeyProducerConsumer(t *testing.T) {
 		return true
 	}
 
-	if sub, er := cli.Subscribe("subscriber", NewHeroMessage, cb, ValkeyTopic); er != nil {
+	if sub, er := cli.Subscribe(ctx, "subscriber", NewHeroMessage, cb, ValkeyTopic); er != nil {
 		panic(any(er))
 	} else {
 		fmt.Println("Subscribe to topic returns", sub)
 	}
 
-	// Run in loop and produce heroes every 100 milli
+	// Run in loop and produce heroes every 500 milli
 	count := 0
 	for {
 		count++
 
 		msg := GetRandomHeroMessage(ValkeyTopic)
 		fmt.Printf("%d: creating hero: %s [%s] \n", count, msg.Addressee(), msg.SessionId())
-		if er := prod.Publish(msg); er != nil {
+		if er := prod.Publish(ctx, msg); er != nil {
 			panic(any(er))
 		}
 		time.Sleep(time.Millisecond * 500)

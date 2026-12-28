@@ -1,113 +1,166 @@
-// Valkey based implementation of IDataCache interface
-//
+// Valkey-based implementation of IDataCache and IMessageBus interfaces.
 
-package facilities
+package valkey
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/valkey-io/valkey-go"
+	"github.com/valkey-io/valkey-go/valkeylock"
 
 	"github.com/go-yaaf/yaaf-common/database"
-	. "github.com/go-yaaf/yaaf-common/entity"
-	. "github.com/go-yaaf/yaaf-common/messaging"
+	"github.com/go-yaaf/yaaf-common/entity"
+	"github.com/go-yaaf/yaaf-common/messaging"
+)
+
+var (
+	_ database.IDataCache   = (*ValkeyAdapter)(nil)
+	_ messaging.IMessageBus = (*ValkeyAdapter)(nil)
+)
+
+var (
+	errClientNotInitialized = errors.New("valkey client not initialized")
+	errNilFactory           = errors.New("factory cannot be nil")
+	errNilCallback          = errors.New("callback cannot be nil")
+	errNoTopics             = errors.New("at least one topic is required")
+	errNoKeys               = errors.New("at least one key is required")
+	errConsumerClosed       = errors.New("consumer closed")
+	errReadTimeout          = errors.New("read timeout")
 )
 
 // region Data structure and methods  ----------------------------------------------------------------------------------
 
 type subscriber struct {
-	ps     *valkey.PubSubHooks
 	topics []string
+	stop   func()
 }
 
+// ValkeyAdapter implements database.IDataCache and messaging.IMessageBus backed by Valkey.
 type ValkeyAdapter struct {
 	rc   valkey.Client
-	ctx  context.Context
 	subs map[string]subscriber
-	sync.RWMutex
+	mu   sync.RWMutex
 
-	tmp   []byte
-	tmpMu sync.Mutex
-	uri   string
+	uri      string
+	lockerMu sync.Mutex
+	locker   valkeylock.Locker
+	closed   bool
 }
 
-// NewValkeyDataCache factory method for Valkey IDataCache implementation
+// NewValkeyDataCache creates a Valkey-backed database.IDataCache implementation.
 //
-// param: URI - represents the Valkey connection string in the format of: valkey://user:password@host:port
-// return: IDataCache instance, error
-func NewValkeyDataCache(URI string) (dbs database.IDataCache, error error) {
-	URI = strings.Replace(URI, "valkey://", "redis://", -1)
-	if valkeyClient, err := getValkeyClient(URI); err != nil {
+// URI represents the Valkey connection string in the format valkey://user:password@host:port/db
+// (valkeys://, redis://, rediss://, and unix:// are also supported).
+func NewValkeyDataCache(URI string) (database.IDataCache, error) {
+	valkeyClient, err := getValkeyClient(URI)
+	if err != nil {
 		return nil, err
-	} else {
-		return &ValkeyAdapter{
-			rc:   valkeyClient,
-			subs: make(map[string]subscriber),
-			ctx:  context.Background(),
-			uri:  URI,
-		}, nil
 	}
+	return &ValkeyAdapter{
+		rc:   valkeyClient,
+		subs: make(map[string]subscriber),
+		uri:  URI,
+	}, nil
 }
 
-// NewValkeyMessageBus factory method for Valkey IMessageBus implementation
+// NewValkeyMessageBus creates a Valkey-backed messaging.IMessageBus implementation.
 //
-// param: URI - represents the Valkey connection string in the format of: valkey://user:password@host:port
-// return: IDataCache instance, error
-func NewValkeyMessageBus(URI string) (mq IMessageBus, error error) {
-
-	URI = strings.Replace(URI, "valkey://", "redis://", -1)
-	if valkeyClient, err := getValkeyClient(URI); err != nil {
+// URI represents the Valkey connection string in the format valkey://user:password@host:port/db
+// (valkeys://, redis://, rediss://, and unix:// are also supported).
+func NewValkeyMessageBus(URI string) (messaging.IMessageBus, error) {
+	valkeyClient, err := getValkeyClient(URI)
+	if err != nil {
 		return nil, err
-	} else {
-		return &ValkeyAdapter{
-			rc:   valkeyClient,
-			subs: make(map[string]subscriber),
-			ctx:  context.Background(),
-		}, nil
 	}
+	return &ValkeyAdapter{
+		rc:   valkeyClient,
+		subs: make(map[string]subscriber),
+		uri:  URI,
+	}, nil
 }
 
-// Ping Test connectivity for retries number of time with time interval (in seconds) between retries
-func (r *ValkeyAdapter) Ping(retries uint, intervalInSeconds uint) error {
-
+// Ping tests connectivity to Valkey up to retries times, waiting intervalInSeconds between attempts.
+func (r *ValkeyAdapter) Ping(ctx context.Context, retries uint, intervalInSeconds uint) error {
+	ctx = normalizeContext(ctx)
 	if r.rc == nil {
-		return fmt.Errorf("valkey client not initialized")
+		return errClientNotInitialized
 	}
 
-	cmd := r.rc.B().Ping().Build()
+	attempts := retries
+	if attempts == 0 {
+		attempts = 1
+	}
 
-	for i := 0; i < int(retries); i++ {
-		if res := r.rc.Do(context.Background(), cmd); res.Error() == nil {
-			return nil
+	var lastErr error
+	for i := uint(0); i < attempts; i++ {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		time.Sleep(time.Second * time.Duration(intervalInSeconds))
+		cmd := r.rc.B().Ping().Build()
+		if err := r.rc.Do(ctx, cmd).Error(); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+
+		if i+1 < attempts && intervalInSeconds > 0 {
+			timer := time.NewTimer(time.Duration(intervalInSeconds) * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
 	}
-	return fmt.Errorf("no connection")
+	return fmt.Errorf("no connection: %w", lastErr)
 }
 
-// Close cache and free resources
+// Close stops all active subscriptions, closes any shared distributed locker, and releases the Valkey client.
 func (r *ValkeyAdapter) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	stops := make([]func(), 0, len(r.subs))
+	for _, sub := range r.subs {
+		if sub.stop != nil {
+			stops = append(stops, sub.stop)
+		}
+	}
+	clear(r.subs)
+	r.mu.Unlock()
+
+	for _, stop := range stops {
+		stop()
+	}
+
+	r.lockerMu.Lock()
+	lck := r.locker
+	r.locker = nil
+	r.lockerMu.Unlock()
+	if lck != nil {
+		lck.Close()
+	}
+
 	if r.rc != nil {
 		r.rc.Close()
-		return nil
-	} else {
-		return nil
 	}
+	return nil
 }
 
-// CloneDataCache creates a clone of this instance
-func (r *ValkeyAdapter) CloneDataCache() (dbs database.IDataCache, err error) {
+// CloneDataCache creates a new database.IDataCache instance using the same URI.
+func (r *ValkeyAdapter) CloneDataCache() (database.IDataCache, error) {
 	return NewValkeyDataCache(r.uri)
 }
 
-// CloneMessageBus creates a clone of this instance
-func (r *ValkeyAdapter) CloneMessageBus() (dbs IMessageBus, err error) {
+// CloneMessageBus creates a new messaging.IMessageBus instance using the same URI.
+func (r *ValkeyAdapter) CloneMessageBus() (messaging.IMessageBus, error) {
 	return NewValkeyMessageBus(r.uri)
 }
 
@@ -115,75 +168,96 @@ func (r *ValkeyAdapter) CloneMessageBus() (dbs IMessageBus, err error) {
 
 // region PRIVATE SECTION ----------------------------------------------------------------------------------------------
 
-// Get native Valkey client and provide client name
+func normalizeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// sanitizeURLError strips raw URL details (which may contain credentials) from *url.Error.
+func sanitizeURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Errorf("invalid valkey URI: %w", urlErr.Err)
+	}
+	return fmt.Errorf("invalid valkey URI: %w", err)
+}
+
+// getValkeyClient parses URI and constructs a valkey.Client with a default client name.
 func getValkeyClient(URI string) (valkey.Client, error) {
+	options, err := valkey.ParseURL(URI)
+	if err != nil {
+		return nil, sanitizeURLError(err)
+	}
 
-	if options, err := valkey.ParseURL(URI); err != nil {
-		return nil, err
-	} else {
-		// Create Valkey client and set client name
-		valkeyClient, er := valkey.NewClient(options)
-		if er != nil {
-			return nil, fmt.Errorf("can't create Valkey client: %s", er.Error())
+	if options.ClientName == "" {
+		if path, execErr := os.Executable(); execErr == nil {
+			options.ClientName = fmt.Sprintf("%s:%d", filepath.Base(path), os.Getpid())
+		} else {
+			options.ClientName = fmt.Sprintf("_:%d", os.Getpid())
 		}
-		if valkeyClient == nil {
-			return nil, fmt.Errorf("valkey client is nil")
-		}
-
-		clientName := fmt.Sprintf("_:%d", os.Getegid())
-		if path, er2 := os.Executable(); er2 == nil {
-			clientName = fmt.Sprintf("%s:%d", filepath.Base(path), os.Getegid())
-		}
-		fmt.Println(clientName)
-
-		cmd := valkeyClient.B().ClientSetname().ConnectionName(clientName).Build()
-		_ = valkeyClient.Do(context.Background(), cmd)
-		return valkeyClient, nil
 	}
+
+	valkeyClient, err := valkey.NewClient(options)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create valkey client: %w", err)
+	}
+	if valkeyClient == nil {
+		return nil, errClientNotInitialized
+	}
+	return valkeyClient, nil
 }
 
-// convert raw data to entity
-func rawToEntity(factory EntityFactory, bytes []byte) (Entity, error) {
-	entity := factory()
-	if err := Unmarshal(bytes, &entity); err != nil {
-		return nil, err
-	} else {
-		return entity, nil
+// rawToEntity unmarshals raw bytes into a new entity produced by factory.
+func rawToEntity(factory entity.EntityFactory, bytes []byte) (entity.Entity, error) {
+	if factory == nil {
+		return nil, errNilFactory
 	}
+	ent := factory()
+	if err := entity.Unmarshal(bytes, &ent); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal entity: %w", err)
+	}
+	return ent, nil
 }
 
-// convert entity to raw data
-func entityToRaw(entity Entity) ([]byte, error) {
-	return Marshal(entity)
+// entityToRaw marshals an entity into raw bytes.
+func entityToRaw(ent entity.Entity) ([]byte, error) {
+	if ent == nil {
+		return nil, errors.New("entity cannot be nil")
+	}
+	data, err := entity.Marshal(ent)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal entity: %w", err)
+	}
+	return data, nil
 }
 
-// convert raw data to message
-func rawToMessage(factory MessageFactory, bytes []byte) (IMessage, error) {
-	message := factory()
-	if err := Unmarshal(bytes, &message); err != nil {
-		return nil, err
-	} else {
-		return message, nil
+// rawToMessage unmarshals raw bytes into a new message produced by factory.
+func rawToMessage(factory messaging.MessageFactory, bytes []byte) (messaging.IMessage, error) {
+	if factory == nil {
+		return nil, errNilFactory
 	}
+	msg := factory()
+	if err := entity.Unmarshal(bytes, &msg); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal message: %w", err)
+	}
+	return msg, nil
 }
 
-// convert message to raw data
-func messageToRaw(message IMessage) ([]byte, error) {
-	return Marshal(message)
-}
-
-// Check if the byte array representing a JSON string
-func isJsonString(bytes []byte) bool {
-	if len(bytes) < 2 {
-		return false
+// messageToRaw marshals a message into raw bytes.
+func messageToRaw(msg messaging.IMessage) ([]byte, error) {
+	if msg == nil {
+		return nil, errors.New("message cannot be nil")
 	}
-	if string(bytes[0:1]) == "{" && string(bytes[len(bytes)-1:]) == "}" {
-		return true
+	data, err := entity.Marshal(msg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal message: %w", err)
 	}
-	if string(bytes[0:1]) == "[" && string(bytes[len(bytes)-1:]) == "]" {
-		return true
-	}
-	return false
+	return data, nil
 }
 
 // endregion

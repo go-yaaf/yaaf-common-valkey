@@ -5,6 +5,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -50,6 +51,9 @@ func (s *ValkeyQueueTestSuite) SetupSuite() {
 
 // TearDownSuite will be run once at the end of the testing suite, after all tests have been run
 func (s *ValkeyQueueTestSuite) TearDownSuite() {
+	if s.mq != nil {
+		_ = s.mq.Close()
+	}
 	err := utils.DockerUtils().StopContainer(containerName)
 	assert.Nil(s.T(), err)
 }
@@ -58,12 +62,13 @@ func (s *ValkeyQueueTestSuite) TearDownSuite() {
 func (s *ValkeyQueueTestSuite) createSUT() messaging.IMessageBus {
 
 	uri := fmt.Sprintf("valkey://localhost:%s", dbPort)
-	sut, err := facilities.NewValkeyMessageBus(uri)
+	sut, err := valkey.NewValkeyMessageBus(uri)
 	if err != nil {
 		panic(any(err))
 	}
 
-	if err := sut.Ping(5, 5); err != nil {
+	ctx := context.Background()
+	if err := sut.Ping(ctx, 5, 5); err != nil {
 		fmt.Println("error pinging database")
 		panic(any(err))
 	}
@@ -71,15 +76,16 @@ func (s *ValkeyQueueTestSuite) createSUT() messaging.IMessageBus {
 	// Push messages to 4 queues (queue_0, queue_1, queue_2, queue_3)
 	for idx, hero := range list_of_heroes {
 		queue := fmt.Sprintf("queue_%d", idx%4)
-		_ = sut.Push(newHeroMessage(queue, hero.(*Hero)))
+		_ = sut.Push(ctx, newHeroMessage(queue, hero.(*Hero)))
 	}
 	return sut
 }
 
 func (s *ValkeyQueueTestSuite) TestValkeyMessageBus_Pop() {
 
+	ctx := context.Background()
 	for {
-		if msg, err := s.mq.Pop(NewHeroMessage, 0, "queue_0"); err == nil {
+		if msg, err := s.mq.Pop(ctx, NewHeroMessage, 0, "queue_0"); err == nil {
 			hero := msg.Payload().(*Hero)
 			fmt.Println(msg.Topic(), hero.Id, hero.Name)
 		} else {
@@ -91,17 +97,18 @@ func (s *ValkeyQueueTestSuite) TestValkeyMessageBus_Pop() {
 
 func (s *ValkeyQueueTestSuite) TestValkeyMessageBus_PopWithTimeout() {
 
-	// Push message to queue_y after 10 seconds
+	ctx := context.Background()
+	// Push message to queue_x after 5 seconds
 	go func() {
 		time.Sleep(time.Second * 5)
-		_ = s.mq.Push(newHeroMessage("queue_x", &Hero{
+		_ = s.mq.Push(ctx, newHeroMessage("queue_x", &Hero{
 			BaseEntity: entity.BaseEntity{},
 			Key:        100,
 			Name:       "Delayed hero",
 		}))
 	}()
 
-	if msg, err := s.mq.Pop(NewHeroMessage, time.Second*12, "queue_x", "queue_y", "queue_z"); err != nil {
+	if msg, err := s.mq.Pop(ctx, NewHeroMessage, time.Second*12, "queue_x", "queue_y", "queue_z"); err != nil {
 		fmt.Println(err.Error())
 	} else {
 		hero := msg.Payload().(*Hero)

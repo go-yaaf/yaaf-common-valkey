@@ -5,6 +5,7 @@
 package test
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"testing"
@@ -51,6 +52,9 @@ func (s *ValkeyPubSubTestSuite) SetupSuite() {
 
 // TearDownSuite will be run once at the end of the testing suite, after all tests have been run
 func (s *ValkeyPubSubTestSuite) TearDownSuite() {
+	if s.mq != nil {
+		_ = s.mq.Close()
+	}
 	err := utils.DockerUtils().StopContainer(containerName)
 	assert.Nil(s.T(), err)
 }
@@ -59,12 +63,12 @@ func (s *ValkeyPubSubTestSuite) TearDownSuite() {
 func (s *ValkeyPubSubTestSuite) createSUT() messaging.IMessageBus {
 
 	uri := fmt.Sprintf("valkey://localhost:%s", dbPort)
-	sut, err := facilities.NewValkeyMessageBus(uri)
+	sut, err := valkey.NewValkeyMessageBus(uri)
 	if err != nil {
 		panic(any(err))
 	}
 
-	if err := sut.Ping(5, 5); err != nil {
+	if err := sut.Ping(context.Background(), 5, 5); err != nil {
 		fmt.Println("error pinging database")
 		panic(any(err))
 	}
